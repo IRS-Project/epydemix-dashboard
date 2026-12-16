@@ -161,7 +161,7 @@ def render_observed_panel(model: str, geography: str) -> None:
         up = st.file_uploader("Case cross-tab CSV", type=["csv"], key="observed_upload",
                               label_visibility="collapsed")
         if up is not None:
-            sig = f"{up.name}:{up.size}"
+            sig = up.file_id  # new for every upload, so a corrected file is always re-read
             if st.session_state.get("_observed_upload_sig") != sig:
                 meta_u, raw_u = parse_raw_csv_text(
                     up.getvalue().decode("utf-8-sig", errors="replace"))

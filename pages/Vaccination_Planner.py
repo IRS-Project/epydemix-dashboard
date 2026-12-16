@@ -244,7 +244,7 @@ with st.expander("⬆ Upload coverage data (age × vaccination status, or a dire
     up_cov_file = st.file_uploader("Coverage CSV", type=["csv"], key="cov_upload",
                                    label_visibility="collapsed")
     if up_cov_file is not None:
-        sig = f"{up_cov_file.name}:{up_cov_file.size}"
+        sig = up_cov_file.file_id  # new for every upload, so a corrected file is always re-read
         if st.session_state.get("_cov_upload_sig") != sig:
             from data.observed_datasets import coverage_from_csv_text, parse_raw_csv_text
             text = up_cov_file.getvalue().decode("utf-8-sig", errors="replace")
@@ -287,11 +287,11 @@ with p2:
     if st.button("Delete profile", use_container_width=True, key="planner_del_cov", disabled=disabled_pdel,
                  help="The neutral default profile cannot be deleted." if disabled_pdel else None):
         if up_cov and sel_prof == up_cov["name"] and sel_prof not in saved_names:
+            # Keep _cov_upload_sig: the file is still in the uploader, and clearing
+            # the signature would load it again on the rerun below.
             st.session_state.pop("uploaded_coverage", None)
-            st.session_state.pop("_cov_upload_sig", None)
         else:
             delete_coverage_profile(sel_prof)
-        st.session_state["planner_cov_profile"] = DEFAULT_COVERAGE_NAME  # avoid stale selection
         st.success(f"Deleted '{sel_prof}'.")
         st.rerun()
 

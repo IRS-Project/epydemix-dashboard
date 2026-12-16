@@ -122,8 +122,8 @@ def coverage_from_raw(raw: dict) -> dict:
 #   (1) age × vaccination-status cross-tab (the primary / "prior" format):
 #         # name: My County pertussis cases
 #         age_label,No,Unknown,Yes
-#         1,16,0,13
-#         50+,9,1,8
+#         1,4,0,6
+#         50+,3,1,7
 #
 #   (2) a direct coverage table (percent up-to-date per band):
 #         age_band,pct_up_to_date
@@ -268,8 +268,11 @@ def effective_registry(uploaded: dict | None = None) -> dict:
 # coverage profile (derived % up-to-date) and the observed-case comparison.
 CROSSTAB_TEMPLATE_CSV = (
     "# name: My area pertussis cases\n"
-    "# source: (optional) where this came from\n"
-    "# geography_hint: (optional) e.g. United_States__Oregon__Lane_County\n"
+    "# source:\n"
+    "# geography_hint:\n"
+    "#\n"
+    "# source and geography_hint are optional. A geography_hint looks like\n"
+    "# United_States__Oregon__Lane_County\n"
     "#\n"
     "# One row per age group. No = not up to date, Yes = up to date, Unknown =\n"
     "# unknown status (excluded). Age labels may be model bands (below), single\n"
