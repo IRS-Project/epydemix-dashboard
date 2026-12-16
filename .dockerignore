@@ -1,7 +1,8 @@
 .git
 .gitignore
 .devcontainer
-.streamlit
+.streamlit/*
+!.streamlit/config.toml
 __pycache__
 *.pyc
 *.pyo
