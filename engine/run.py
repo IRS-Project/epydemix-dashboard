@@ -575,10 +575,9 @@ def run_pertussis_stub(scenario: dict) -> pd.DataFrame:
 
     # Initial conditions: either seeded from an observed case dataset, or from
     # the initial-condition sliders.
-    if scenario.get("observed_mode") == "Seed initial state" and scenario.get("observed_dataset"):
+    if scenario.get("observed_mode") == "Seed initial state" and scenario.get("observed_raw"):
         from engine.calibration import seed_ic_from_observed
-        from data.observed_datasets import OBSERVED_DATASETS
-        raw = OBSERVED_DATASETS[scenario["observed_dataset"]]["raw"]
+        raw = scenario["observed_raw"]
         ic = seed_ic_from_observed(
             model.population.Nk,
             raw,

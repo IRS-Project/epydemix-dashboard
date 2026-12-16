@@ -9,7 +9,7 @@ from ui.scenarios import render_save_run_controls, render_saved_scenarios_list
 from ui.vaccinations import render_vaccination_campaigns
 from schemas import INITIAL_CONDITION_DEFAULTS, MODEL_PARAM_SCHEMAS
 from state import reset_model_params_to_defaults, reset_initial_conditions_to_defaults, reset_workspace
-from data.observed_datasets import OBSERVED_DATASETS, aggregate_to_bands, summary
+from data.observed_datasets import aggregate_to_bands, summary
 from constants import DEFAULT_AGE_GROUPS
 
 
@@ -71,12 +71,11 @@ def _show_seasonality_dialog(est: dict) -> None:
 
 
 @st.dialog("Observed data feeding the calibration", width="large")
-def _show_observed_dialog(choice: str) -> None:
+def _show_observed_dialog(choice: str, meta: dict) -> None:
     """Modal popup: the exact observed dataset (raw rows + aggregated bands +
     the shares the calibrator targets)."""
     import pandas as pd
 
-    meta = OBSERVED_DATASETS[choice]
     raw = meta["raw"]
 
     st.markdown(f"**{choice}**")
@@ -140,89 +139,143 @@ def render_observed_panel(model: str, geography: str) -> None:
     st.session_state.setdefault("observed_dataset", None)
     st.session_state.setdefault("observed_mode", "Off")
 
-    names = ["None"] + list(OBSERVED_DATASETS.keys())
+    from data.observed_datasets import (effective_registry, parse_raw_csv_text,
+                                         CROSSTAB_TEMPLATE_CSV)
+
+    # Upload a case cross-tab (age x vaccination status) for THIS session only —
+    # it is never written to disk nor shared with other users/sessions. A bordered
+    # container (not an expander) because this panel already sits inside an expander.
+    with st.container(border=True):
+        st.markdown("**⬆ Upload observed case data (age × vaccination status)**")
+        st.caption(
+            "CSV with columns **age_label, No, Unknown, Yes** (optional `# name:` and "
+            "`# source:` header lines). Held in your session only — nothing is bundled "
+            "with the app or saved server-side."
+        )
+        st.download_button(
+            "⬇ Download CSV template", data=CROSSTAB_TEMPLATE_CSV,
+            file_name="observed_cases_template.csv", mime="text/csv",
+            key="observed_template_dl",
+            help="A blank cross-tab (one row per age band) to fill in and upload.",
+        )
+        up = st.file_uploader("Case cross-tab CSV", type=["csv"], key="observed_upload",
+                              label_visibility="collapsed")
+        if up is not None:
+            sig = f"{up.name}:{up.size}"
+            if st.session_state.get("_observed_upload_sig") != sig:
+                meta_u, raw_u = parse_raw_csv_text(
+                    up.getvalue().decode("utf-8-sig", errors="replace"))
+                if raw_u:
+                    name = meta_u.get("name") or up.name
+                    st.session_state["uploaded_observed"] = {
+                        "name": name, "raw": raw_u,
+                        "note": meta_u.get("note", ""),
+                        "source": meta_u.get("source", "Uploaded (this session)"),
+                        "geography_hint": meta_u.get("geography_hint"),
+                        "source_path": None,
+                    }
+                    st.session_state["observed_dataset"] = name
+                    st.session_state["_observed_upload_sig"] = sig
+                    st.success(f"Loaded '{name}' ({len(raw_u)} rows) for this session.")
+                    st.rerun()
+                else:
+                    st.error("No usable rows. Expected columns: age_label, No, Unknown, Yes.")
+
+    registry = effective_registry(st.session_state.get("uploaded_observed"))
+    names = ["None"] + list(registry.keys())
     current = st.session_state.get("observed_dataset") or "None"
     choice = st.selectbox(
         "Observed dataset",
         options=names,
         index=names.index(current) if current in names else 0,
-        help="Real-world case data (by age and vaccination status) to compare against or seed from.",
+        help="Real-world case data (by age and vaccination status) to compare against or "
+             "seed from. Upload your own above, or place CSVs in data/observed/ on the server.",
     )
     st.session_state["observed_dataset"] = None if choice == "None" else choice
 
-    if choice == "None":
-        st.caption("Select a dataset to overlay it on results, seed the outbreak from it, or auto-calibrate.")
-        return
+    # meta is None in "curve-only" mode (no age/vaccination cross-tab selected).
+    # The weekly-curve target and ABC-SMC below still work; the dataset-specific
+    # widgets (overlay/seed, coarse auto-calibrate) are gated behind a selection.
+    meta = None if choice == "None" else registry.get(choice)
 
-    meta = OBSERVED_DATASETS[choice]
-    st.caption(meta.get("note", ""))
-    if meta.get("source"):
-        st.caption(f"Source: {meta['source']}")
-    if st.button("🔍 View observed data", use_container_width=True,
-                 help="Show the exact case counts (raw rows and model-band aggregation) "
-                      "that feed the calibration."):
-        _show_observed_dialog(choice)
-    hint = meta.get("geography_hint")
-    if hint and hint != geography:
-        st.info(f"This dataset is for **{hint}**. Set Geography to match for a like-for-like comparison.")
-
-    st.radio(
-        "Use the dataset as",
-        options=["Off", "Overlay / compare", "Seed initial state"],
-        key="observed_mode",
-        help=(
-            "Overlay / compare: show observed vs. modeled case age-distribution and "
-            "vaccinated share after a run.  Seed initial state: start the outbreak "
-            "from the observed counts (No→naive, Yes→partial), then project forward."
-        ),
-    )
-
-    # ---- Auto-calibrate (coarse) --------------------------------------------
-    st.markdown("**Auto-calibrate (coarse)**")
-    st.caption(
-        "Grid-search R₀, σ (partial infectiousness) and the Sₚ share of the immune "
-        "pool to best match the observed vaccinated-share and age distribution. "
-        "Uses a reduced number of stochastic runs for speed."
-    )
-    if st.button("Calibrate to observed", use_container_width=True):
-        from state import build_current_config
-        from engine.run import run_scenario
-        from engine.calibration import calibrate_to_observed
-        import engine.run as _runmod
-
-        raw = meta["raw"]
-        with st.spinner("Running coarse calibration (27 evaluations)…"):
-            base = build_current_config(model, geography)
-            old_nsim = _runmod.N_SIM
-            _runmod.N_SIM = 5  # speed up the search
-            try:
-                res = calibrate_to_observed(base, raw, run_scenario)
-            finally:
-                _runmod.N_SIM = old_nsim
-
-        best = res["best"]
-        # Apply best params to the structured store and clear widget keys so the
-        # inputs re-initialise to the calibrated values on rerun.
-        mp_store = st.session_state["model_params"][model]
-        mp_store["R0"] = float(best["R0"])
-        mp_store["rel_infectiousness_partial"] = float(best["rel_infectiousness_partial"])
-        st.session_state["initial_conditions"]["partial_immune_pct"] = float(best["partial_immune_pct"])
-        for k in ("R0", "rel_infectiousness_partial"):
-            st.session_state.pop(f"param_{model}_{k}", None)
-
-        st.session_state["_calib_result"] = res
-        st.rerun()
-
-    res = st.session_state.get("_calib_result")
-    if res:
-        b = res["best"]
-        st.success(
-            f"Best fit → R₀={b['R0']}, σ={b['rel_infectiousness_partial']}, "
-            f"Sₚ share={b['partial_immune_pct']}% · modeled vaccinated share "
-            f"{b['modeled_partial_share']:.0%} vs observed "
-            f"{res['observed']['overall_partial_share']:.0%} "
-            f"(age-dist RMSE {b['age_dist_rmse']:.3f}). Applied — click Run to simulate."
+    if meta is None:
+        st.session_state["observed_mode"] = "Off"
+        st.caption(
+            "No age/vaccination cross-tab selected. You can still calibrate to a "
+            "**weekly NNDSS curve** alone below — *curve-only calibration*, which fits "
+            "R₀ from the outbreak's growth rate and peak timing (used when a state has "
+            "a weekly series but no age cross-tab). Select a dataset to additionally "
+            "fit the age distribution, overlay it, or seed the outbreak from it."
         )
+    else:
+        st.caption(meta.get("note", ""))
+        if meta.get("source"):
+            st.caption(f"Source: {meta['source']}")
+        if st.button("🔍 View observed data", use_container_width=True,
+                     help="Show the exact case counts (raw rows and model-band aggregation) "
+                          "that feed the calibration."):
+            _show_observed_dialog(choice, meta)
+        hint = meta.get("geography_hint")
+        if hint and hint != geography:
+            st.info(f"This dataset is for **{hint}**. Set Geography to match for a like-for-like comparison.")
+
+        st.radio(
+            "Use the dataset as",
+            options=["Off", "Overlay / compare", "Seed initial state"],
+            key="observed_mode",
+            help=(
+                "Overlay / compare: show observed vs. modeled case age-distribution and "
+                "vaccinated share after a run.  Seed initial state: start the outbreak "
+                "from the observed counts (No→naive, Yes→partial), then project forward."
+            ),
+        )
+
+        # ---- Auto-calibrate (coarse) ----------------------------------------
+        st.markdown("**Auto-calibrate (coarse)**")
+        st.caption(
+            "Grid-search R₀, σ (partial infectiousness) and the Sₚ share of the immune "
+            "pool to best match the observed vaccinated-share and age distribution. "
+            "Uses a reduced number of stochastic runs for speed."
+        )
+        if st.button("Calibrate to observed", use_container_width=True):
+            from state import build_current_config
+            from engine.run import run_scenario
+            from engine.calibration import calibrate_to_observed
+            import engine.run as _runmod
+
+            raw = meta["raw"]
+            with st.spinner("Running coarse calibration (27 evaluations)…"):
+                base = build_current_config(model, geography)
+                old_nsim = _runmod.N_SIM
+                _runmod.N_SIM = 5  # speed up the search
+                try:
+                    res = calibrate_to_observed(base, raw, run_scenario)
+                finally:
+                    _runmod.N_SIM = old_nsim
+
+            best = res["best"]
+            # Apply best params to the structured store and clear widget keys so the
+            # inputs re-initialise to the calibrated values on rerun.
+            mp_store = st.session_state["model_params"][model]
+            mp_store["R0"] = float(best["R0"])
+            mp_store["rel_infectiousness_partial"] = float(best["rel_infectiousness_partial"])
+            st.session_state["initial_conditions"]["partial_immune_pct"] = float(best["partial_immune_pct"])
+            for k in ("R0", "rel_infectiousness_partial"):
+                st.session_state.pop(f"param_{model}_{k}", None)
+
+            st.session_state["_calib_result"] = res
+            st.rerun()
+
+        res = st.session_state.get("_calib_result")
+        if res:
+            b = res["best"]
+            st.success(
+                f"Best fit → R₀={b['R0']}, σ={b['rel_infectiousness_partial']}, "
+                f"Sₚ share={b['partial_immune_pct']}% · modeled vaccinated share "
+                f"{b['modeled_partial_share']:.0%} vs observed "
+                f"{res['observed']['overall_partial_share']:.0%} "
+                f"(age-dist RMSE {b['age_dist_rmse']:.3f}). Applied — click Run to simulate."
+            )
 
     # ---- Weekly incidence time series (shape target) ------------------------
     st.markdown("**Weekly incidence time series (shape target)**")
@@ -376,8 +429,10 @@ def render_observed_panel(model: str, geography: str) -> None:
     st.markdown("**Calibrate (Bayesian · ABC-SMC)**")
     st.caption(
         "Approximate Bayesian Computation with Sequential Monte Carlo. Returns posterior medians "
-        "and 95% credible intervals for R₀, σ, δ and the Sₚ share, fit to the observed "
-        "vaccinated-share and age distribution. Heavier than the coarse search — expect a few minutes."
+        "and 95% credible intervals for R₀, σ, δ and the Sₚ share. Fits whichever targets are "
+        "attached: the observed age distribution / vaccinated-share (when a dataset is selected) "
+        "and/or the weekly curve below. With only a weekly curve, R₀ is well constrained but σ, δ "
+        "and the Sₚ share stay near their priors. Heavier than the coarse search — expect a few minutes."
     )
     if st.session_state.get("_weekly_fit_on") and st.session_state.get("_weekly_meta"):
         _wm = st.session_state["_weekly_meta"]
@@ -411,7 +466,15 @@ def render_observed_panel(model: str, geography: str) -> None:
         from engine.calibration import abc_smc_calibrate
         import engine.run as _runmod
 
-        raw = meta["raw"]
+        raw = meta["raw"] if meta else None
+        if raw is None and not (st.session_state.get("_weekly_fit_on")
+                                and st.session_state.get("_weekly_meta")):
+            st.warning(
+                "Curve-only calibration needs a weekly NNDSS curve. Fetch a weekly series "
+                "above and tick “Use weekly curve in ABC-SMC calibration”, or select an "
+                "observed dataset to fit the age distribution."
+            )
+            st.stop()
         prog = st.progress(0.0, text="Starting ABC-SMC…")
 
         def _cb(frac, msg):
@@ -434,28 +497,42 @@ def render_observed_panel(model: str, geography: str) -> None:
             _runmod.N_SIM = old_nsim
         prog.progress(1.0, text="Done")
 
-        # Apply posterior medians to the scenario
+        # Apply posterior medians to the scenario. In curve-only mode (no age
+        # cross-tab) only R₀ is identifiable from a weekly curve, so leave σ, δ and
+        # the Sₚ share at their current (literature-default) values rather than
+        # overwriting them with weakly-informed, near-prior medians.
         s = abc["summary"]
         mp_store = st.session_state["model_params"][model]
         mp_store["R0"] = round(s["R0"]["median"], 2)
-        mp_store["rel_infectiousness_partial"] = round(s["rel_infectiousness_partial"]["median"], 3)
-        mp_store["rel_susceptibility_partial"] = round(s["rel_susceptibility_partial"]["median"], 3)
-        st.session_state["initial_conditions"]["partial_immune_pct"] = round(s["partial_immune_pct"]["median"], 1)
-        for k in ("R0", "rel_infectiousness_partial", "rel_susceptibility_partial"):
-            st.session_state.pop(f"param_{model}_{k}", None)
+        st.session_state.pop(f"param_{model}_R0", None)
+        if raw is not None:
+            mp_store["rel_infectiousness_partial"] = round(s["rel_infectiousness_partial"]["median"], 3)
+            mp_store["rel_susceptibility_partial"] = round(s["rel_susceptibility_partial"]["median"], 3)
+            st.session_state["initial_conditions"]["partial_immune_pct"] = round(s["partial_immune_pct"]["median"], 1)
+            for k in ("rel_infectiousness_partial", "rel_susceptibility_partial"):
+                st.session_state.pop(f"param_{model}_{k}", None)
         st.session_state["_abc_result"] = abc
+        st.session_state["_abc_curve_only"] = raw is None
         st.rerun()
 
     abc_res = st.session_state.get("_abc_result")
     if abc_res:
         import pandas as pd
         s = abc_res["summary"]
+        _curve_only = st.session_state.get("_abc_curve_only", False)
         st.success(
             f"Posterior applied (medians) — {abc_res['n_particles']} particles over "
             f"{abc_res['rounds_completed']} round(s). Click Run to simulate."
         )
+        if _curve_only:
+            st.caption(
+                "Curve-only calibration: **only R₀ was applied**. σ, δ and the Sₚ share "
+                "are shown for reference but a weekly curve does not constrain them, so "
+                "they were left at their current values (their intervals below sit near "
+                "the full prior)."
+            )
         table = pd.DataFrame([
-            {"Parameter": s[k]["label"],
+            {"Parameter": s[k]["label"] + ("  ✓ applied" if (not _curve_only or k == "R0") else "  (not applied)"),
              "Posterior median": f"{s[k]['median']:.3g}",
              "95% credible interval": f"{s[k]['lo']:.3g} – {s[k]['hi']:.3g}"}
             for k in abc_res["params"]

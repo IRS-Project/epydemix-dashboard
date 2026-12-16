@@ -205,19 +205,77 @@ st.divider()
 # =============================================================================
 # 2. Vaccination coverage by age (saved profiles)
 # =============================================================================
-st.header("2 · Vaccination coverage by age (saved profiles)")
+st.header("2 · Vaccination coverage by age")
 st.caption(
-    "Named coverage profiles map each age band to a percent immune / up-to-date. "
-    "They are stored on disk (data/saved_coverage.json) and persist between sessions; "
-    "the **Lane County (observed)** profile — derived from the same case data used in "
-    "the calibration area (percent of cases up-to-date by age) — is provided by default. "
-    "Applying a profile sets "
-    "the model's starting immunity by age (the partially-immune Sₚ pool), overriding the "
-    "uniform 'Background immunity' slider. Saved profiles are also selectable from the "
-    "main **Dashboard** under Initial conditions."
+    "Coverage profiles map each age band to a percent immune / up-to-date. No data "
+    "is bundled — **upload your own** case data (below), edit the grid, or load a "
+    "saved profile. Applying a profile sets the model's starting immunity by age "
+    "(the partially-immune Sₚ pool), overriding the uniform 'Background immunity' "
+    "slider. Saved profiles persist on disk (data/saved_coverage.json) and are also "
+    "selectable from the main **Dashboard** under Initial conditions."
 )
 
+# ---- Upload coverage data (session only) ------------------------------------
+with st.expander("⬆ Upload coverage data (age × vaccination status, or a direct % column)",
+                 expanded=False):
+    st.caption(
+        "Two formats accepted: a case cross-tab **age_label, No, Unknown, Yes** "
+        "(coverage derived as % up-to-date = Yes ÷ (Yes + No)), or a direct "
+        "**age_band, pct_up_to_date** table. The upload stays in your session — it is "
+        "not written to disk unless you click **Save profile** below. A cross-tab "
+        "upload also feeds the observed-case comparison on the main Dashboard."
+    )
+    from data.observed_datasets import CROSSTAB_TEMPLATE_CSV, COVERAGE_TEMPLATE_CSV
+    t1, t2 = st.columns(2, gap="small")
+    with t1:
+        st.download_button(
+            "⬇ Cross-tab template", data=CROSSTAB_TEMPLATE_CSV,
+            file_name="observed_cases_template.csv", mime="text/csv",
+            key="cov_tmpl_crosstab", use_container_width=True,
+            help="age_label, No, Unknown, Yes — coverage derived as Yes/(Yes+No). Feeds both features.",
+        )
+    with t2:
+        st.download_button(
+            "⬇ Direct % template", data=COVERAGE_TEMPLATE_CSV,
+            file_name="coverage_template.csv", mime="text/csv",
+            key="cov_tmpl_direct", use_container_width=True,
+            help="age_band, pct_up_to_date — coverage percentages entered directly.",
+        )
+    up_cov_file = st.file_uploader("Coverage CSV", type=["csv"], key="cov_upload",
+                                   label_visibility="collapsed")
+    if up_cov_file is not None:
+        sig = f"{up_cov_file.name}:{up_cov_file.size}"
+        if st.session_state.get("_cov_upload_sig") != sig:
+            from data.observed_datasets import coverage_from_csv_text, parse_raw_csv_text
+            text = up_cov_file.getvalue().decode("utf-8-sig", errors="replace")
+            meta_u, mapping = coverage_from_csv_text(text)
+            if mapping is not None:
+                name = meta_u.get("name") or up_cov_file.name
+                st.session_state["uploaded_coverage"] = {"name": name, "mapping": mapping}
+                st.session_state["planner_cov_profile"] = name
+                st.session_state["_cov_upload_sig"] = sig
+                # A cross-tab also becomes the session observed dataset.
+                _, raw_u = parse_raw_csv_text(text)
+                if raw_u:
+                    st.session_state["uploaded_observed"] = {
+                        "name": name, "raw": raw_u,
+                        "note": meta_u.get("note", ""),
+                        "source": meta_u.get("source", "Uploaded (this session)"),
+                        "geography_hint": meta_u.get("geography_hint"), "source_path": None,
+                    }
+                st.success(f"Loaded coverage '{name}' for this session.")
+                st.rerun()
+            else:
+                st.error("Couldn't read coverage. Expected either "
+                         "age_label,No,Unknown,Yes or age_band,pct_up_to_date.")
+
 cov_profiles = load_saved_coverage()
+saved_names = set(cov_profiles.keys())
+up_cov = st.session_state.get("uploaded_coverage")
+if up_cov:  # inject the session upload into the dropdown (not persisted to disk)
+    cov_profiles = {**cov_profiles,
+                    up_cov["name"]: {ag: float(up_cov["mapping"].get(ag, 0.0))
+                                     for ag in DEFAULT_AGE_GROUPS}}
 prof_names = list(cov_profiles.keys())
 
 p1, p2 = st.columns([1.6, 0.7], gap="small")
@@ -227,8 +285,13 @@ with p2:
     st.markdown("<div style='height:1.8em'></div>", unsafe_allow_html=True)
     disabled_pdel = (sel_prof == DEFAULT_COVERAGE_NAME)
     if st.button("Delete profile", use_container_width=True, key="planner_del_cov", disabled=disabled_pdel,
-                 help="The default Oregon profile cannot be deleted." if disabled_pdel else None):
-        delete_coverage_profile(sel_prof)
+                 help="The neutral default profile cannot be deleted." if disabled_pdel else None):
+        if up_cov and sel_prof == up_cov["name"] and sel_prof not in saved_names:
+            st.session_state.pop("uploaded_coverage", None)
+            st.session_state.pop("_cov_upload_sig", None)
+        else:
+            delete_coverage_profile(sel_prof)
+        st.session_state["planner_cov_profile"] = DEFAULT_COVERAGE_NAME  # avoid stale selection
         st.success(f"Deleted '{sel_prof}'.")
         st.rerun()
 

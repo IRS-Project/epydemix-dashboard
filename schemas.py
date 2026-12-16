@@ -118,7 +118,7 @@ MODEL_PARAM_SCHEMAS = {
             "label": "$R_0$",
             "type": "float",
             "min": 5.0,
-            "max": 17.0,
+            "max": 18.0,
             "step": 0.1,
             "default": 8.0,
             "help": ("**Description:** Average number of secondary cases from one infectious individual "
@@ -256,9 +256,16 @@ MODEL_PARAM_SCHEMAS = {
                      "Slower than ω₁ — partial immunity persists longer.\n\n"
                      "**Default rationale:** The residual, non-sterilizing phase outlasts ω₁ (Wendelboe 2005: "
                      "natural-infection immunity extends toward ~20 y). 12 years keeps the ordering ω₂ > ω₁ "
-                     "and sits within the reviewed range."),
+                     "and sits within the reviewed clinical range (4–20 y).\n\n"
+                     "**Note (least-certain parameter):** Wearing & Rohani (2009) estimated natural-infection "
+                     "immunity is far longer — a mean of ≥30 years — from England & Wales epidemic signatures. "
+                     "This is the single most uncertain parameter here. It also sets the inter-epidemic cycle: "
+                     "in the demographic companion model, raising ω₂ from 12 → 30 y lengthens the intrinsic "
+                     "period from ~2.0 → ~2.4 y. The 12 y default is a mid clinical value; raise it toward "
+                     "30 y for a long-immunity (Wearing–Rohani) scenario."),
             "references": [
                 "Wendelboe AM, Van Rie A, Salmaso S, Englund JA. Duration of immunity against pertussis after natural infection or vaccination. Pediatr Infect Dis J. 2005;24(5 Suppl):S58–S61.",
+                "Wearing HJ, Rohani P. Estimating the duration of pertussis immunity using epidemiological signatures. PLoS Pathog. 2009;5(10):e1000647 (mean natural immunity ≥30 y).",
             ],
         },
         {
@@ -370,15 +377,25 @@ MODEL_PARAM_SCHEMAS = {
 INITIAL_CONDITION_DEFAULTS = {
     "SEIR (Measles)": {"infected_pct": 0.1, "immune_pct": 85.0},
     "SEIRS (Influenza)": {"infected_pct": 0.1, "immune_pct": 25.0},
-    # "Background immunity" seeds the partial-immunity pool (Sp/Rp/R). At an
-    # endemic start most of a vaccinated population carries partial immunity.
+    # "Background immunity" seeds the partial-immunity pool (Sp/Rp/R).
     # partial_infection_pct: share of seeded infections in the partial track (Ep/Ip).
     # partial_immune_pct:    Sp share of the immunity pool (remainder split Rp/R).
+    #
+    # NOTE on the effective susceptible pool: because Sp is only partially protected
+    # (rel_susceptibility delta=0.3), the EFFECTIVE susceptible fraction is
+    # (1-immune_pct) + delta*(immune_pct*partial_immune_pct). The old defaults
+    # (immune 85, partial 71) put 60% of the population in Sp -> effective
+    # susceptibility 33% -> R_eff = R0*0.33 ~ 2.6, which made the uncalibrated
+    # baseline infect ~68% of the population in one season (implausible). The
+    # 71% was also mis-derived from a vaccinated-share-of-CASES statistic. These
+    # defaults (immune 90, partial 30 -> effective susceptibility ~18%, R_eff ~1.4)
+    # give a visible but realistic single-season outbreak. The guardrail in the
+    # Visualization panel shows R_eff and the attack rate so you can tune these.
     "SEIRS (Pertussis)": {
         "infected_pct": 0.1,
-        "immune_pct": 85.0,
+        "immune_pct": 90.0,
         "partial_infection_pct": 33.0,
-        "partial_immune_pct": 71.0,
+        "partial_immune_pct": 30.0,
     },
     "SEIHR (COVID-19)": {"infected_pct": 0.1, "immune_pct": 25.0},
 }

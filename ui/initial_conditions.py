@@ -90,11 +90,16 @@ def render_initial_conditions(model: str, ic_defaults: dict) -> None:
             # (managed on the Vaccination Planner page). When enabled it overrides
             # the uniform "Background immunity" slider above.
             profiles = load_saved_coverage()
+            _up_cov = st.session_state.get("uploaded_coverage")
+            if _up_cov:  # include this session's uploaded coverage (not persisted)
+                profiles = {**profiles,
+                            _up_cov["name"]: {ag: float(_up_cov["mapping"].get(ag, 0.0))
+                                              for ag in DEFAULT_AGE_GROUPS}}
             use_age = st.checkbox(
                 "Use a saved coverage profile as starting immunity (age-stratified)",
                 value=bool(st.session_state.get("use_age_immunity", False)),
                 help="Overrides the uniform 'Background immunity' with per-age-band immunity. "
-                     "Create/edit profiles on the Vaccination Planner page.",
+                     "Upload or create/edit profiles on the Vaccination Planner page.",
             )
             if use_age and profiles:
                 names = list(profiles.keys())
