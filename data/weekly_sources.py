@@ -75,19 +75,32 @@ def _soql(params: dict, timeout: int = 30) -> list:
 def fetch_cdc_weekly_pertussis(area: str, years=None, timeout: int = 30) -> pd.DataFrame:
     """Fetch the weekly pertussis series for a reporting area from CDC NNDSS.
 
-    Returns a DataFrame [year, week, cases] sorted chronologically. A week with
-    no `m1` value is a genuine zero. Raises on a network/HTTP error."""
+    Returns a DataFrame [year, week, cases] sorted chronologically.
+
+    IMPORTANT: the dataset's `m1` column (current-week new cases) systematically
+    UNDER-counts — CDC adds many cases straight to the year-to-date cumulative
+    without attributing them to a specific week (reporting lag). So this derives
+    the weekly series from the YTD cumulative column `m3` (week-over-week
+    differences), which matches the authoritative annual totals (e.g. Oregon 2025
+    = 1,560, not the ~390 you get summing `m1`). Falls back to `m1` only if `m3`
+    is entirely absent for a year. Raises on a network/HTTP error."""
     q_area = _area_query_value(area).replace("'", "''")
     where = f"label='{CDC_LABEL}' AND upper(states)=upper('{q_area}')"
     if years:
         yrs = ",".join(f"'{int(y)}'" for y in years)
         where += f" AND year in({yrs})"
     rows = _soql({
-        "$select": "year,week,m1",
+        "$select": "year,week,m1,m3",   # m1 = current week; m3 = cumulative YTD
         "$where": where,
         "$order": "year,week",
         "$limit": "5000",
     }, timeout=timeout)
+
+    def _num(raw):
+        try:
+            return float(raw) if raw not in (None, "", ".", "-") else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
 
     recs = []
     for r in rows:
@@ -95,19 +108,29 @@ def fetch_cdc_weekly_pertussis(area: str, years=None, timeout: int = 30) -> pd.D
             y, w = int(r["year"]), int(r["week"])
         except (KeyError, TypeError, ValueError):
             continue
-        raw = r.get("m1")
-        try:
-            cases = int(float(raw)) if raw not in (None, "", ".", "-") else 0
-        except (TypeError, ValueError):
-            cases = 0
-        recs.append((y, w, cases))
+        recs.append((y, w, _num(r.get("m1")), _num(r.get("m3"))))
 
-    df = pd.DataFrame(recs, columns=["year", "week", "cases"])
-    if not df.empty:
-        # Eras do not overlap, but guard against any duplicate (year, week).
-        df = (df.groupby(["year", "week"], as_index=False)["cases"].max()
-                .sort_values(["year", "week"]).reset_index(drop=True))
-    return df
+    raw = pd.DataFrame(recs, columns=["year", "week", "m1", "m3"])
+    if raw.empty:
+        return pd.DataFrame(columns=["year", "week", "cases"])
+    # Eras do not overlap, but guard against any duplicate (year, week).
+    raw = raw.groupby(["year", "week"], as_index=False).agg(m1=("m1", "max"), m3=("m3", "max"))
+
+    parts = []
+    for y, g in raw.groupby("year", sort=True):
+        g = g.sort_values("week")
+        cum = g["m3"].ffill()                     # YTD cumulative, forward-filled
+        if cum.notna().any():
+            cum = cum.fillna(0.0)
+            weekly = cum.diff()
+            weekly.iloc[0] = cum.iloc[0]          # first week = first cumulative
+            # NOT clipped: sum of diffs == final YTD exactly (a downward data
+            # revision shows as a small negative week; calibration clips those).
+        else:                                     # no YTD column for this year -> use m1
+            weekly = g["m1"].fillna(0.0).clip(lower=0.0)
+        parts.append(pd.DataFrame({"year": int(y), "week": g["week"].astype(int),
+                                   "cases": weekly.round().astype(int)}))
+    return pd.concat(parts, ignore_index=True).sort_values(["year", "week"]).reset_index(drop=True)
 
 
 def load_weekly_pertussis(area: str, years=None, refresh: bool = False):

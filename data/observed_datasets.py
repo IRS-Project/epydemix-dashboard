@@ -4,6 +4,13 @@
 # compared against model output. Each dataset is a cross-tab of case counts by
 # age and vaccination-up-to-date status.
 #
+# NO case data is bundled with the app. Datasets come from either:
+#   (a) CSVs an operator places in data/observed/ on the server, or
+#   (b) a CSV the user uploads at runtime, held in their Streamlit session only
+#       (never written to disk, never visible to other users/sessions).
+# This keeps potentially sensitive local surveillance data out of the shipped
+# code and out of the broader user base.
+#
 # Mapping to the pertussis partial-immunity model:
 #   - "No"  (not up to date) -> naive-track cases      ~ I  (E_to_I)
 #   - "Yes" (up to date)     -> partial-track cases    ~ Ip (Ep_to_Ip)
@@ -14,54 +21,30 @@
 
 import csv
 import glob
+import io
 import os
 
-from constants import DEFAULT_AGE_GROUPS  # ["0-4","5-19","20-49","50-64","65+"]
+from constants import DEFAULT_AGE_GROUPS  # ["0-1","1-6","7-10","11-19","20-49","50-64","65+"]
 
-# Directory holding user-editable observed-case CSVs (one dataset per file).
+# Directory holding operator-supplied observed-case CSVs (one dataset per file).
+# Empty by default — nothing ships here.
 OBSERVED_DIR = os.path.join(os.path.dirname(__file__), "observed")
 
-# --- Raw source table: age_label -> {"No":, "Unknown":, "Yes":} ------------------
-LANE_COUNTY_RAW = {
-    "1": {"No": 16, "Unknown": 0, "Yes": 13},
-    "2": {"No": 12, "Unknown": 0, "Yes": 10},
-    "3": {"No": 3, "Unknown": 0, "Yes": 9},
-    "4": {"No": 9, "Unknown": 0, "Yes": 1},
-    "5": {"No": 4, "Unknown": 1, "Yes": 4},
-    "6": {"No": 1, "Unknown": 1, "Yes": 7},
-    "7": {"No": 5, "Unknown": 0, "Yes": 7},
-    "8": {"No": 6, "Unknown": 0, "Yes": 7},
-    "9": {"No": 4, "Unknown": 0, "Yes": 10},
-    "10": {"No": 8, "Unknown": 1, "Yes": 18},
-    "11": {"No": 22, "Unknown": 1, "Yes": 8},
-    "12": {"No": 8, "Unknown": 1, "Yes": 8},
-    "13": {"No": 10, "Unknown": 0, "Yes": 9},
-    "14": {"No": 4, "Unknown": 0, "Yes": 15},
-    "15": {"No": 6, "Unknown": 1, "Yes": 14},
-    "16": {"No": 2, "Unknown": 0, "Yes": 35},
-    "17": {"No": 1, "Unknown": 1, "Yes": 38},
-    "18": {"No": 3, "Unknown": 0, "Yes": 21},
-    "19": {"No": 3, "Unknown": 0, "Yes": 19},
-    "20": {"No": 3, "Unknown": 2, "Yes": 9},
-    "21": {"No": 4, "Unknown": 1, "Yes": 9},
-    "22-24": {"No": 3, "Unknown": 2, "Yes": 7},
-    "25-29": {"No": 3, "Unknown": 2, "Yes": 4},
-    "30-34": {"No": 3, "Unknown": 0, "Yes": 4},
-    "35-39": {"No": 2, "Unknown": 0, "Yes": 9},
-    "40-44": {"No": 4, "Unknown": 1, "Yes": 6},
-    "45-49": {"No": 2, "Unknown": 2, "Yes": 2},
-    "50+": {"No": 9, "Unknown": 1, "Yes": 8},
-}
 
-
-def _age_label_to_band(label: str) -> str:
-    """Map a source age label to one of DEFAULT_AGE_GROUPS."""
-    if label == "50+":
-        return "50-64"  # source does not separate 65+; folded here
-    if "-" in label:
-        lo = int(label.split("-")[0])
-    else:
-        lo = int(label)
+def _age_label_to_band(label):
+    """Map a source age label to one of DEFAULT_AGE_GROUPS, or None if it can't be
+    parsed (so a messy row is skipped rather than crashing). Accepts single years
+    ("16"), ranges ("22-24") and open-ended tops ("50+", "65+")."""
+    label = (label or "").strip()
+    try:
+        if label.endswith("+"):
+            lo = int(label[:-1])
+        elif "-" in label:
+            lo = int(label.split("-")[0])
+        else:
+            lo = int(label)
+    except (TypeError, ValueError):
+        return None
     if lo < 1:
         return "0-1"
     if lo <= 6:
@@ -77,17 +60,19 @@ def _age_label_to_band(label: str) -> str:
     return "65+"
 
 
-def aggregate_to_bands(raw: dict = LANE_COUNTY_RAW) -> dict:
+def aggregate_to_bands(raw: dict) -> dict:
     """
-    Aggregate the raw table into the model's 5 age bands.
+    Aggregate a raw cross-tab into the model's age bands.
 
-    Returns a dict: band -> {"No":, "Unknown":, "Yes":, "total":,
-                             "naive":, "partial":}
+    `raw` maps age_label -> {"No":, "Unknown":, "Yes":}.
+    Returns a dict: band -> {"No":, "Unknown":, "Yes":, "total":, "naive":, "partial":}
     where naive == No and partial == Yes (track proxies).
     """
     bands = {ag: {"No": 0, "Unknown": 0, "Yes": 0} for ag in DEFAULT_AGE_GROUPS}
     for label, counts in raw.items():
         band = _age_label_to_band(label)
+        if band is None:
+            continue  # unparseable age label -> skip rather than crash
         for k in ("No", "Unknown", "Yes"):
             bands[band][k] += counts.get(k, 0)
     for ag, c in bands.items():
@@ -97,7 +82,7 @@ def aggregate_to_bands(raw: dict = LANE_COUNTY_RAW) -> dict:
     return bands
 
 
-def summary(raw: dict = LANE_COUNTY_RAW) -> dict:
+def summary(raw: dict) -> dict:
     """Overall totals and case-based track shares (excluding Unknown)."""
     no = sum(c["No"] for c in raw.values())
     unk = sum(c["Unknown"] for c in raw.values())
@@ -110,60 +95,130 @@ def summary(raw: dict = LANE_COUNTY_RAW) -> dict:
     }
 
 
+def coverage_from_raw(raw: dict) -> dict:
+    """Derive an age-band coverage profile (% up-to-date) from a case cross-tab:
+    % up-to-date (band) = Yes / (Yes + No), excluding Unknown.
+
+    When the source folds 65+ into "50+", 65+ is backfilled from the 50-64 value.
+
+    NOTE: this is the vaccinated *share of cases*, a proxy for population coverage
+    (in a highly vaccinated population many cases are breakthroughs)."""
+    bands = aggregate_to_bands(raw)
+    prof = {}
+    for ag in DEFAULT_AGE_GROUPS:
+        known = bands[ag]["naive"] + bands[ag]["partial"]  # No + Yes
+        prof[ag] = round(100.0 * bands[ag]["partial"] / known, 1) if known > 0 else 0.0
+    if prof.get("65+", 0.0) == 0.0 and bands["65+"]["total"] == 0:
+        prof["65+"] = prof.get("50-64", 0.0)
+    return prof
+
+
 # ----------------------------------------------------------------------------
-# CSV loader — observed datasets maintained outside the source
+# CSV parsing
 # ----------------------------------------------------------------------------
 # A dataset CSV has an optional metadata header (comment lines beginning with
-# "#", as "# key: value") followed by a data table:
+# "#", as "# key: value") followed by a data table. Two table shapes are accepted:
 #
-#     # name: Lane County, Oregon — pertussis cases
-#     # geography_hint: United_States__Oregon__Lane_County
-#     # note: Cumulative confirmed pertussis cases ...
-#     age_label,No,Unknown,Yes
-#     1,16,0,13
-#     22-24,3,2,7
-#     50+,9,1,8
+#   (1) age × vaccination-status cross-tab (the primary / "prior" format):
+#         # name: My County pertussis cases
+#         age_label,No,Unknown,Yes
+#         1,4,0,6
+#         50+,3,1,7
 #
-# age_label follows the same convention as LANE_COUNTY_RAW (single years, "lo-hi"
-# bands, or "50+"); it is folded into the model's 5 bands by _age_label_to_band.
-def load_raw_from_csv(path: str):
-    """Parse one observed-case CSV. Returns (meta_dict, raw_dict) where raw_dict
-    maps age_label -> {"No":, "Unknown":, "Yes":}. Missing count columns default
-    to 0; rows with a blank age_label are skipped."""
+#   (2) a direct coverage table (percent up-to-date per band):
+#         age_band,pct_up_to_date
+#         0-1,45
+#         65+,60
+#
+# age_label follows the LANE_COUNTY convention (single years, "lo-hi" bands, or
+# "50+"); it is folded into the model's bands by _age_label_to_band.
+
+_PCT_COLS = ("pct", "percent", "coverage", "% immune", "pct_up_to_date",
+             "up_to_date_pct", "immune_pct", "coverage_pct")
+_AGE_COLS = ("age_band", "age_label", "age", "band")
+
+
+def _split_meta_and_table(text: str):
+    """Return (meta_dict, data_lines) — strip '# key: value' comment lines."""
     meta: dict = {}
     data_lines: list = []
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for line in f:
-            s = line.strip()
-            if not s:
-                continue
-            if s.startswith("#"):
-                body = s[1:].strip()
-                if ":" in body:
-                    k, v = body.split(":", 1)
-                    meta[k.strip().lower()] = v.strip()
-                continue
-            data_lines.append(line)
+    for line in io.StringIO(text):
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            body = s[1:].strip()
+            if ":" in body:
+                k, v = body.split(":", 1)
+                meta[k.strip().lower()] = v.strip()
+            continue
+        data_lines.append(line)
+    return meta, data_lines
 
+
+def _to_int(x):
+    try:
+        return int(float(x))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_raw_csv_text(text: str):
+    """Parse a cross-tab CSV (text). Returns (meta, raw) where raw maps
+    age_label -> {"No":, "Unknown":, "Yes":}. Rows with a blank age label are
+    skipped; missing count columns default to 0. Headers are case-insensitive."""
+    meta, data_lines = _split_meta_and_table(text)
     raw: dict = {}
-    reader = csv.DictReader(data_lines)  # first non-comment line is the header
-
-    def _to_int(x):
-        try:
-            return int(float(x))
-        except (TypeError, ValueError):
-            return 0
-
+    reader = csv.DictReader(data_lines)
     for row in reader:
-        label = (row.get("age_label") or "").strip()
+        r = {(k or "").strip().lower(): v for k, v in row.items()}
+        label = next((str(r[c]).strip() for c in _AGE_COLS if r.get(c)), "")
         if not label:
             continue
         raw[label] = {
-            "No": _to_int(row.get("No")),
-            "Unknown": _to_int(row.get("Unknown")),
-            "Yes": _to_int(row.get("Yes")),
+            "No": _to_int(r.get("no")),
+            "Unknown": _to_int(r.get("unknown")),
+            "Yes": _to_int(r.get("yes")),
         }
     return meta, raw
+
+
+def load_raw_from_csv(path: str):
+    """Parse one observed-case CSV file. Returns (meta, raw)."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return parse_raw_csv_text(f.read())
+
+
+def coverage_from_csv_text(text: str):
+    """Return (meta, {band: pct}) from an uploaded CSV, tolerant of two shapes:
+    a direct percent column (see _PCT_COLS) keyed by age band/label, or an
+    age×vaccination-status cross-tab (derive % up-to-date via coverage_from_raw).
+    Returns ({}, None) if neither shape yields data."""
+    meta, data_lines = _split_meta_and_table(text)
+    reader = csv.DictReader(data_lines)
+    fields = [(f or "").strip().lower() for f in (reader.fieldnames or [])]
+    pct_col = next((c for c in _PCT_COLS if c in fields), None)
+
+    if pct_col:
+        mapping: dict = {}
+        for row in reader:
+            r = {(k or "").strip().lower(): v for k, v in row.items()}
+            label = next((str(r[c]).strip() for c in _AGE_COLS if r.get(c)), "")
+            if not label:
+                continue
+            band = label if label in DEFAULT_AGE_GROUPS else _age_label_to_band(label)
+            try:
+                mapping[band] = float(r[pct_col])
+            except (TypeError, ValueError):
+                continue
+        prof = {ag: float(mapping.get(ag, 0.0)) for ag in DEFAULT_AGE_GROUPS}
+        return meta, prof
+
+    # Fall back to the cross-tab shape.
+    _, raw = parse_raw_csv_text(text)
+    if raw:
+        return meta, coverage_from_raw(raw)
+    return meta, None
 
 
 def _discover_csv_datasets() -> dict:
@@ -189,17 +244,60 @@ def _discover_csv_datasets() -> dict:
     return out
 
 
-# Registry of available observed datasets (name -> metadata + accessors).
-# Loaded from data/observed/*.csv; falls back to the built-in Lane County table
-# so the app still works if the directory is missing or empty.
+# Registry of operator-supplied observed datasets (name -> metadata + raw).
+# Loaded from data/observed/*.csv; empty when none are present. Nothing is
+# bundled. A user-uploaded dataset lives in session state, not here (see
+# effective_registry).
 OBSERVED_DATASETS = _discover_csv_datasets()
-if not OBSERVED_DATASETS:
-    OBSERVED_DATASETS = {
-        "Lane County, Oregon — pertussis cases": {
-            "geography_hint": "United_States__Oregon__Lane_County",
-            "raw": LANE_COUNTY_RAW,
-            "note": "Cumulative confirmed pertussis cases by age and vaccination-up-to-date status.",
-            "source": "Lane County pertussis case line-list, provided by the SOAR/IRS team.",
-            "source_path": None,
-        },
-    }
+
+
+def effective_registry(uploaded: dict | None = None) -> dict:
+    """Operator-supplied datasets plus the caller's session-uploaded one (if any).
+    `uploaded` is the st.session_state['uploaded_observed'] dict or None. Kept out
+    of OBSERVED_DATASETS so one user's upload never leaks into another's session."""
+    reg = dict(OBSERVED_DATASETS)
+    if uploaded and uploaded.get("raw") and uploaded.get("name"):
+        reg[uploaded["name"]] = uploaded
+    return reg
+
+
+# ----------------------------------------------------------------------------
+# Downloadable upload templates (blank skeletons, one row per model age band)
+# ----------------------------------------------------------------------------
+# Cross-tab: counts by age and vaccination-up-to-date status. Feeds both the
+# coverage profile (derived % up-to-date) and the observed-case comparison.
+CROSSTAB_TEMPLATE_CSV = (
+    "# name: My area pertussis cases\n"
+    "# source:\n"
+    "# geography_hint:\n"
+    "#\n"
+    "# source and geography_hint are optional. A geography_hint looks like\n"
+    "# United_States__Oregon__Lane_County\n"
+    "#\n"
+    "# One row per age group. No = not up to date, Yes = up to date, Unknown =\n"
+    "# unknown status (excluded). Age labels may be model bands (below), single\n"
+    "# years (e.g. 16), ranges (e.g. 22-24), or open tops (50+, 65+).\n"
+    "age_label,No,Unknown,Yes\n"
+    "0-1,0,0,0\n"
+    "1-6,0,0,0\n"
+    "7-10,0,0,0\n"
+    "11-19,0,0,0\n"
+    "20-49,0,0,0\n"
+    "50-64,0,0,0\n"
+    "65+,0,0,0\n"
+)
+
+# Direct coverage: percent up-to-date per band (used only for the coverage grid).
+COVERAGE_TEMPLATE_CSV = (
+    "# name: My area coverage\n"
+    "#\n"
+    "# pct_up_to_date = percent of this age band that is immune / up to date (0-100).\n"
+    "age_band,pct_up_to_date\n"
+    "0-1,0\n"
+    "1-6,0\n"
+    "7-10,0\n"
+    "11-19,0\n"
+    "20-49,0\n"
+    "50-64,0\n"
+    "65+,0\n"
+)

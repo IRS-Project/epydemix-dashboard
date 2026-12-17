@@ -809,16 +809,15 @@ def render_hospitalizations_tab(primary_id, selected_ids, scenarios, results):
 
 def render_observed_comparison(primary_id, scenarios, results):
     """Compare the primary run against the selected observed case dataset."""
-    from data.observed_datasets import OBSERVED_DATASETS
     from engine.calibration import observed_targets, modeled_case_summary, fit_error
 
     cfg = scenarios[primary_id]["config"]
     ds_name = cfg.get("observed_dataset")
-    if not ds_name or ds_name not in OBSERVED_DATASETS:
+    raw = cfg.get("observed_raw")
+    if not raw:
         st.info("No observed dataset selected for the primary scenario.")
         return
 
-    raw = OBSERVED_DATASETS[ds_name]["raw"]
     obs = observed_targets(raw)
     mod = modeled_case_summary(results[primary_id]["transitions"])
     err = fit_error(obs, mod)
@@ -835,13 +834,29 @@ def render_observed_comparison(primary_id, scenarios, results):
     c3.metric("Age-dist RMSE (fit)", f"{err['age_dist_rmse']:.3f}")
 
     # --- Age distribution: observed vs modeled (normalised shares) ---
+    st.markdown("**Case age distribution (share of total)**")
+    show_reported = st.checkbox(
+        "Show reporting-weighted (severity-adjusted) modeled distribution",
+        value=False,
+        help="Observed surveillance counts REPORTED cases; the model produces INFECTIONS. "
+             "This overlays modeled infections weighted by an age-specific detection proxy "
+             "(the hospitalization IHRs: infants ~0.30 vs 0.01–0.04 for others), which lifts "
+             "the infant share and lowers older bands — the main reason infections and "
+             "reported cases differ by age.",
+    )
     rows = []
     for i, ag in enumerate(DEFAULT_AGE_GROUPS):
         rows.append({"age_group": ag, "source": "Observed", "share": float(obs["age_dist"][i])})
-        rows.append({"age_group": ag, "source": "Modeled", "share": float(mod["age_dist"][i])})
+        rows.append({"age_group": ag, "source": "Modeled (infections)", "share": float(mod["age_dist"][i])})
+    if show_reported:
+        from engine.hospitalization import _DEFAULT_IHR
+        ihr = np.array([_DEFAULT_IHR.get(ag, 0.01) for ag in DEFAULT_AGE_GROUPS], dtype=float)
+        rep = np.asarray(mod["age_dist"], dtype=float) * ihr
+        rep = rep / rep.sum() if rep.sum() > 0 else rep
+        for i, ag in enumerate(DEFAULT_AGE_GROUPS):
+            rows.append({"age_group": ag, "source": "Modeled (reporting-weighted)", "share": float(rep[i])})
     dist_df = pd.DataFrame(rows)
 
-    st.markdown("**Case age distribution (share of total)**")
     chart = (
         alt.Chart(dist_df)
         .mark_bar()
@@ -898,10 +913,13 @@ def render_observed_comparison(primary_id, scenarios, results):
         mime="text/csv",
     )
     st.caption(
-        "Note: the modeled age distribution is driven by the geography's contact matrix and "
-        "will not necessarily match reporting-skewed surveillance data (e.g. adolescent-heavy "
-        "pertussis case counts). The vaccinated-share comparison is the more meaningful "
-        "structural check for this model."
+        "Note: the model produces **infections**; surveillance counts **reported cases**, which "
+        "are skewed by age-specific detection — infants are over-detected (severe, hospitalised) "
+        "and adults heavily under-ascertained (seroprevalence studies suggest adult pertussis is "
+        "reported ~10²–10³× below true infection). The modeled *infection* age distribution is "
+        "driven by the contact matrix and will not match reporting-skewed counts; tick the "
+        "reporting-weighted option above to apply a severity proxy, or use the vaccinated-share "
+        "comparison, which is the more robust structural check. See docs/validation (§3d)."
     )
 
 
@@ -1082,6 +1100,47 @@ def render_viz_panel(model: str, geography: str) -> None:
         )
     
     selected_ids = [primary_id] + compare_ids
+
+    # ---- Guardrail: effective R and attack rate (makes a runaway baseline obvious) ----
+    try:
+        _cfg = scenarios[primary_id]["config"]
+        if _cfg.get("model") == "SEIRS (Pertussis)":
+            _comp = results[primary_id]["compartments"]
+            _trans = results[primary_id]["transitions"]
+            _N = float(_cfg["population"].Nk.sum())
+            _S0 = float(_comp["S_total"].to_numpy()[0])
+            _Sp0 = float(_comp["Sp_total"].to_numpy()[0]) if "Sp_total" in _comp.columns else 0.0
+            _delta = float(_cfg["model_params"].get("rel_susceptibility_partial", 0.3))
+            _R0 = float(_cfg["model_params"].get("R0", float("nan")))
+            _eff = (_S0 + _delta * _Sp0) / _N if _N else float("nan")
+            _reff = _R0 * _eff
+            _cum = sum(float(_trans[c].sum()) for c in _trans.columns
+                       if c.startswith("E_to_I_") or c.startswith("Ep_to_Ip_"))
+            _attack = _cum / _N if _N else float("nan")
+            gc = st.columns(4)
+            gc[0].metric("Effective susceptible", f"{_eff:.0%}",
+                         help="S + δ·Sₚ as a share of the population — partial-susceptibles (Sₚ) "
+                              "count at the reduced susceptibility δ. This, not the naïve S alone, "
+                              "drives the outbreak.")
+            gc[1].metric("Effective R (R₀ × eff. susc.)", f"{_reff:.2f}",
+                         help="Average secondary cases at the start. >1 grows; the single-season "
+                              "final size climbs steeply as this rises above ~1.3.")
+            gc[2].metric("Modeled attack rate", f"{_attack:.0%}",
+                         help="Share of the population infected over the run — true infections, "
+                              "not reported cases (which are ~10²–10³× fewer).")
+            gc[3].metric("R₀ (set)", f"{_R0:g}")
+            if _attack >= 0.25 or _reff >= 1.6:
+                st.warning(
+                    f"⚠️ Very large single-season outbreak (effective R ≈ {_reff:.1f}, attack rate "
+                    f"≈ {_attack:.0%}). Real pertussis is **endemic** — it circulates at low levels, "
+                    "not as a one-time wave infecting a large share of the population. A high effective "
+                    "R usually means the effective susceptible pool is too large: raise **Background "
+                    "immunity**, lower the **Sₚ share** (Initial conditions), or lower **R₀**. For "
+                    "realistic endemic magnitudes use the **Demography** page or calibrate to data."
+                )
+            st.divider()
+    except Exception:
+        pass
 
     has_observed = bool(scenarios[primary_id]["config"].get("observed_dataset"))
     tab_labels = ["Trajectories", "Summary metrics", "Hospitalizations",

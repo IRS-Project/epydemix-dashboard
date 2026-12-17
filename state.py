@@ -94,6 +94,18 @@ def ensure_results_defaults() -> None:
     st.session_state.setdefault("results", {})  # scenario_id -> pd.DataFrame
 
 
+def _resolve_observed_raw():
+    """Resolve the selected observed dataset's raw cross-tab from the effective
+    registry (operator CSVs + this session's upload). Returns the raw dict or None."""
+    name = st.session_state.get("observed_dataset")
+    if not name:
+        return None
+    from data.observed_datasets import effective_registry
+    reg = effective_registry(st.session_state.get("uploaded_observed"))
+    entry = reg.get(name)
+    return deepcopy(entry["raw"]) if entry and entry.get("raw") else None
+
+
 def build_current_config(model: str, geography: str) -> Dict[str, Any]:
     """
     Collect current UI state into a serializable scenario config dict.
@@ -163,9 +175,12 @@ def build_current_config(model: str, geography: str) -> Dict[str, Any]:
         "daily_doses_by_age": deepcopy(df_doses),
         "daily_doses_by_age_daily": deepcopy(df_doses_daily),
         "spectral_radius_df": deepcopy(spectral_radius_df),
-        # Observed dataset selection (pertussis calibration/comparison)
+        # Observed dataset selection (pertussis calibration/comparison). The raw
+        # cross-tab is resolved here (operator CSV or this session's upload) and
+        # carried in the config so the engine/viz never read a shared global.
         "observed_dataset": st.session_state.get("observed_dataset", None),
         "observed_mode": st.session_state.get("observed_mode", "Off"),
+        "observed_raw": _resolve_observed_raw(),
         # Age-stratified initial immunity (from the Vaccination Planner page)
         "use_age_immunity": bool(st.session_state.get("use_age_immunity", False)),
         "age_immunity_pct": deepcopy(st.session_state.get("age_immunity_pct", None)),

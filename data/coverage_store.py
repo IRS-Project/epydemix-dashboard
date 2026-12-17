@@ -1,12 +1,17 @@
 # data/coverage_store.py
 #
 # Persistent store of named "vaccination coverage / immunity by age" profiles,
-# backed by a JSON file so they survive between sessions. Seeded with an Oregon
-# coverage estimate. Managed from the Vaccination Planner page and selectable
-# from the main dashboard's Initial conditions (applies as age-stratified
-# starting immunity for the pertussis model).
+# backed by a JSON file so they survive between sessions. Managed from the
+# Vaccination Planner page and selectable from the main dashboard's Initial
+# conditions (applies as age-stratified starting immunity for the pertussis model).
 #
 # A profile maps each model age band -> percent immune / up-to-date.
+#
+# NO coverage data is bundled: the store starts with a single neutral, all-zero
+# "Uniform (editable)" profile. Real profiles are created by uploading a case
+# cross-tab (age x vaccination status) or a direct coverage CSV on the
+# Vaccination Planner page, or by editing the grid there. This keeps potentially
+# sensitive local data out of the shipped code.
 
 from __future__ import annotations
 import json
@@ -14,32 +19,17 @@ from copy import deepcopy
 from pathlib import Path
 
 from constants import DEFAULT_AGE_GROUPS
-from data.observed_datasets import aggregate_to_bands, LANE_COUNTY_RAW
 
 _STORE_PATH = Path(__file__).with_name("saved_coverage.json")
 
-DEFAULT_PROFILE_NAME = "Lane County (observed)"
+# Neutral starting profile (no bundled data). Kept so profile selectors are never
+# empty and the "cannot delete the last/default profile" guard has a target.
+DEFAULT_PROFILE_NAME = "Uniform (editable)"
 
 
 def default_coverage() -> dict:
-    """Seed profile derived from the Lane County observed case data (the same
-    dataset used in the calibration area): the percent of cases in each age band
-    that were up-to-date on vaccination (Yes / (Yes + No), excluding Unknown).
-
-    Note: this is the vaccinated *share of cases*, which is not identical to
-    population vaccination coverage — in a highly vaccinated population many
-    cases are breakthroughs. Replace with official ALERT IIS coverage where a
-    true denominator is available.
-    """
-    bands = aggregate_to_bands(LANE_COUNTY_RAW)
-    prof = {}
-    for ag in DEFAULT_AGE_GROUPS:
-        known = bands[ag]["naive"] + bands[ag]["partial"]  # No + Yes
-        prof[ag] = round(100.0 * bands[ag]["partial"] / known, 1) if known > 0 else 0.0
-    # The source folds 65+ into "50+"; backfill 65+ from the 50-64 value.
-    if prof.get("65+", 0.0) == 0.0 and bands["65+"]["total"] == 0:
-        prof["65+"] = prof.get("50-64", 0.0)
-    return prof
+    """Neutral seed profile: 0% in every band (edit or upload to populate)."""
+    return {ag: 0.0 for ag in DEFAULT_AGE_GROUPS}
 
 
 def _normalise(mapping: dict) -> dict:
@@ -58,7 +48,7 @@ def _write(store: dict) -> None:
 
 def load_saved_coverage() -> dict:
     """Return {profile_name: {age_band: pct}}. Creates the file seeded with the
-    Oregon estimate on first access (or if unreadable)."""
+    neutral profile on first access (or if unreadable)."""
     if not _STORE_PATH.exists():
         seed = _seed()
         _write(seed)
@@ -84,7 +74,7 @@ def save_coverage_profile(name: str, mapping: dict) -> dict:
 
 
 def delete_coverage_profile(name: str) -> dict:
-    """Remove a named profile (re-seeds the default if the store empties)."""
+    """Remove a named profile (re-seeds the neutral default if the store empties)."""
     store = load_saved_coverage()
     store.pop(name, None)
     if not store:
@@ -94,5 +84,5 @@ def delete_coverage_profile(name: str) -> dict:
 
 
 def get_coverage_profile(name: str) -> dict:
-    """Return a deep copy of a named profile (seed default if missing)."""
+    """Return a deep copy of a named profile (neutral default if missing)."""
     return deepcopy(load_saved_coverage().get(name, default_coverage()))
